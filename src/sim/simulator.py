@@ -1,4 +1,5 @@
 import datetime
+import logging
 from time import time
 from pyorbital.orbital import Orbital, astronomy
 
@@ -6,17 +7,42 @@ from pydispatch import dispatcher
 import time
 import numpy as np
 
+from tle_loader import get_tle_for_date
+
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s - %(name)s - %(levelname)s - %(message)s"
+)
+logger = logging.getLogger(__name__)
+
 TOPIC_SIMULATION_COMMAND = "simulation.command"
 TOPIC_SATELLITE_GROUND_POSITION = "satellite.ground_position"
 TOPIC_SIMULATION_STEP_FORWARD = "simulation.step_forward"
 TOPIC_SIMULATION_TICK = "simulation.tick"
 
+SATELLITE_NORAD_ID = 60989
 
 
 class Simulator:
-    def __init__(self, name, TLE, t0=None, timing_mode=0, time_step=10):        
+    def __init__(
+        self,
+        name,
+        TLE=None,
+        t0=None,
+        timing_mode=0,
+        time_step=10,
+        norad_id=SATELLITE_NORAD_ID,
+    ):
         self.name = name
-        self.satellite = Orbital(name, line1=TLE[0], line2=TLE[1])
+        self.norad_id = norad_id
+
+        if TLE is not None:
+            self.tle_line1 = TLE[0]
+            self.tle_line2 = TLE[1]
+            logger.info(f"Using provided TLE with epoch from line1")
+        else:
+            self.tle_line1 = None
+            self.tle_line2 = None
+            logger.info("No TLE provided, will load dynamically")
 
         self.timing_mode = timing_mode  # 0 = as fast as possible, 1 = real time, 2 = 2x real time, etc.
         self.time_step = time_step  # in seconds
@@ -25,15 +51,36 @@ class Simulator:
         if self.sim_t0 is None:
             self.sim_t0 = time.time()
 
+        self.satellite = None
+        self._create_satellite()
+
         self.reset()
 
         dispatcher.connect(self.on_command, signal=TOPIC_SIMULATION_COMMAND)
 
+    def _create_satellite(self):
+        """Create or update the Orbital object with current TLE."""
+        if self.tle_line1 and self.tle_line2:
+            line1 = self.tle_line1
+            line2 = self.tle_line2
+        else:
+            target_date = datetime.datetime.fromtimestamp(
+                self.sim_t0, tz=datetime.timezone.utc
+            )
+            line1, line2 = get_tle_for_date(target_date, self.norad_id)
+            self.tle_line1 = line1
+            self.tle_line2 = line2
+
+        self.satellite = Orbital(self.name, line1=line1, line2=line2)
+        logger.info(f"Satellite orbital created with TLE:")
+        logger.info(f"  Line 1: {line1}")
+        logger.info(f"  Line 2: {line2}")
+
     def get_orbital_location(self, time):
-        np_t = np.datetime64(int(self.utcg_time), 's')
+        np_t = np.datetime64(int(self.utcg_time), "s")
         lon, lat, alt = self.satellite.get_lonlatalt(np_t)
         return (lon, lat, alt)
-    
+
     def reset(self):
         self.utcg_time = self.sim_t0
         self.currentTime_EpSec = 0
@@ -49,25 +96,29 @@ class Simulator:
             print(f"[SIM] Advancing simulation by {self.time_step} seconds.")
             if not self.start_time:
                 self.start_time = time.time()
-            if self.timing_mode: 
+            if self.timing_mode:
                 # wait until real time catches up. if timing_mode=0, we run as fast as possible -> this is skipped
-                if (time.time() - self.start_time)*self.timing_mode < self.currentTime_EpSec:
+                if (
+                    time.time() - self.start_time
+                ) * self.timing_mode < self.currentTime_EpSec:
                     return False
-                
+
             self.currentTime_EpSec += self.time_step
             self.utcg_time = self.sim_t0 + self.currentTime_EpSec
-                
-                # This is done for compatibility with other software (non public)
+
+            # This is done for compatibility with other software (non public)
             for i in range(3, -1, -1):
                 dispatcher.send(
                     signal=TOPIC_SIMULATION_STEP_FORWARD,
                     sender=str(self),
-                    data={'counter': i},
+                    data={"counter": i},
                     time=self.utcg_time,
                     time_epsec=self.currentTime_EpSec,
                 )
 
-            self._publish_satellite_ground_position(self.utcg_time, self.currentTime_EpSec)
+            self._publish_satellite_ground_position(
+                self.utcg_time, self.currentTime_EpSec
+            )
         if self.sim_outstanding_rewind_command:
             self.sim_outstanding_rewind_command = False
             self.reset()
@@ -86,30 +137,31 @@ class Simulator:
         dispatcher.send(
             signal=TOPIC_SATELLITE_GROUND_POSITION,
             sender=str(self),
-            data={'lon': lon, 'lat': lat, 'alt': alt},
+            data={"lon": lon, "lat": lat, "alt": alt},
             time=datetime.datetime.fromtimestamp(utcg_time).isoformat(),
             time_epsec=sim_time,
         )
 
-    
     def on_command(self, sender, data):
-        command = data.get('command', '')
-        parameters = data.get('parameters', {})
+        command = data.get("command", "")
+        parameters = data.get("parameters", {})
         print(f"[SIM COMMAND] Command received: {command}")
-        if command == 'start':
+        if command == "start":
             print("[SIM COMMAND] Start simulation command received.")
             if "start_time" in parameters:
                 self.set_start_time(parameters.get("start_time"))
-            self.set_sim_speed(step_size=parameters.get('step_size_seconds', 10),
-                               replay_speed=parameters.get('replay_speed', 1.0))
+            self.set_sim_speed(
+                step_size=parameters.get("step_size_seconds", 10),
+                replay_speed=parameters.get("replay_speed", 1.0),
+            )
             self.sim_is_running = True
-        elif command == 'set_start_time':
+        elif command == "set_start_time":
             print("[SIM COMMAND] Set start time command received.")
             self.set_start_time(parameters.get("start_time"))
-        elif command == 'pause':
+        elif command == "pause":
             print("[SIM COMMAND] Pause simulation command received.")
             self.sim_is_running = False
-        elif command == 'reset':
+        elif command == "reset":
             print("[SIM COMMAND] Reset simulation command received.")
             self.sim_is_running = False
             self.sim_outstanding_rewind_command = True
@@ -128,7 +180,9 @@ class Simulator:
             self.timing_mode = 0  # as fast as possible
 
         # correct the start time to account for speed change. Otherwise there will be jumps in the timeline
-        self.start_time = time.time() - (self.currentTime_EpSec / self.timing_mode if self.timing_mode > 0 else 0)
+        self.start_time = time.time() - (
+            self.currentTime_EpSec / self.timing_mode if self.timing_mode > 0 else 0
+        )
 
     def _parse_start_time(self, start_time):
         if not isinstance(start_time, str):
@@ -152,13 +206,21 @@ class Simulator:
     def set_start_time(self, start_time):
         start_ts = self._parse_start_time(start_time)
         if start_ts is None:
-            print(f"[SIM WARNING] Invalid start_time '{start_time}'. Expected ISO-8601 UTC (e.g. 2026-03-12T12:34:56Z).")
+            print(
+                f"[SIM WARNING] Invalid start_time '{start_time}'. Expected ISO-8601 UTC (e.g. 2026-03-12T12:34:56Z)."
+            )
             return False
 
         self.sim_t0 = start_ts
         self.utcg_time = self.sim_t0
         self.currentTime_EpSec = 0
         self.start_time = None
-        print(f"[SIM COMMAND] Simulation start time set to: {datetime.datetime.fromtimestamp(self.sim_t0).isoformat()}")
+
+        self.tle_line1 = None
+        self.tle_line2 = None
+        self._create_satellite()
+
+        print(
+            f"[SIM COMMAND] Simulation start time set to: {datetime.datetime.fromtimestamp(self.sim_t0).isoformat()}"
+        )
         return True
-        
